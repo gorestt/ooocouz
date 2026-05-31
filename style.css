@@ -1,0 +1,552 @@
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
+from http import cookies
+from pathlib import Path
+from datetime import date, datetime
+import csv
+import html
+import io
+import sqlite3
+import sys
+import uuid
+
+from database import get_connection, init_db
+
+HOST = "127.0.0.1"
+PORT = 8000
+SESSIONS = {}
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+ROLE_NAMES = {
+    "admin": "Администратор",
+    "director": "Руководитель",
+    "manager": "Менеджер проекта",
+    "engineer": "Инженер",
+    "accountant": "Бухгалтер",
+}
+STATUS_NAMES = {
+    "planned": "Запланировано", "in_progress": "В работе", "paused": "Приостановлено",
+    "completed": "Завершено", "cancelled": "Отменено", "done": "Выполнено",
+    "overdue": "Просрочено", "draft": "Черновик", "active": "Действует", "closed": "Закрыт",
+    "pending": "На согласовании", "approved": "Согласовано", "rejected": "Отклонено",
+    "open": "Открыт", "controlled": "На контроле",
+}
+
+# Разграничение доступа по ролям.
+ROLE_PAGES = {
+    "admin": {"/", "/projects", "/tasks", "/my-tasks", "/resources", "/requests", "/risks", "/clients", "/contracts", "/reports", "/audit", "/permissions"},
+    "director": {"/", "/projects", "/tasks", "/my-tasks", "/resources", "/requests", "/risks", "/clients", "/contracts", "/reports", "/audit", "/permissions"},
+    "manager": {"/", "/projects", "/tasks", "/my-tasks", "/resources", "/requests", "/risks", "/clients", "/reports"},
+    "engineer": {"/", "/projects", "/my-tasks", "/resources", "/requests", "/risks"},
+    "accountant": {"/", "/clients", "/contracts", "/resources", "/reports"},
+}
+ROLE_ACTIONS = {
+    "admin": {"add_project", "add_task", "add_resource", "add_request", "approve_request", "reject_request", "add_risk", "update_task", "export_reports"},
+    "director": {"add_project", "add_task", "add_request", "approve_request", "reject_request", "add_risk", "update_task", "export_reports"},
+    "manager": {"add_project", "add_task", "add_request", "add_risk", "update_task"},
+    "engineer": {"add_request", "update_own_task"},
+    "accountant": {"export_reports"},
+}
+
+NAV_ITEMS = [
+    ("/", "Панель"), ("/projects", "Объекты"), ("/tasks", "Все задачи"), ("/my-tasks", "Мои задачи"),
+    ("/resources", "Ресурсы"), ("/requests", "Заявки"), ("/risks", "Риски"), ("/clients", "Заказчики"),
+    ("/contracts", "Договоры"), ("/reports", "Отчёты"), ("/audit", "Журнал"), ("/permissions", "Права")
+]
+
+
+def esc(value):
+    return html.escape(str(value if value is not None else ""))
+
+
+def fmt_money(value):
+    try:
+        return f"{float(value):,.0f}".replace(",", " ") + " руб."
+    except Exception:
+        return "0 руб."
+
+
+def query_all(sql, params=()):
+    with get_connection() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def query_one(sql, params=()):
+    with get_connection() as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def execute(sql, params=()):
+    with get_connection() as conn:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.lastrowid
+
+
+def log_action(user, action, details=""):
+    if user:
+        execute("INSERT INTO audit_logs(user_id, action, details) VALUES (?, ?, ?)", (user["id"], action, details))
+
+
+def can(user, action):
+    return action in ROLE_ACTIONS.get(user.get("role"), set())
+
+
+def can_page(user, path):
+    return path in ROLE_PAGES.get(user.get("role"), set())
+
+
+def require_action(handler, user, action):
+    if not can(user, action):
+        handler.send_html(layout("Доступ запрещён", f"<section class='panel'><h2>Недостаточно прав</h2><p>Операция недоступна для роли: {ROLE_NAMES.get(user['role'], user['role'])}.</p></section>", user), code=403)
+        return False
+    return True
+
+
+def layout(title, content, user=None):
+    nav = ""
+    if user:
+        allowed = ROLE_PAGES.get(user["role"], set())
+        nav = "".join(f'<a href="{href}">{text}</a>' for href, text in NAV_ITEMS if href in allowed)
+    user_block = ""
+    if user:
+        user_block = f"""
+        <div class="user-box">
+            <span>{esc(user['full_name'])}</span>
+            <small>{ROLE_NAMES.get(user['role'], user['role'])}</small>
+            <a class="logout" href="/logout">Выйти</a>
+        </div>"""
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{esc(title)}</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <aside class="sidebar">
+        <div class="logo">ООО «СОЮЗ»</div>
+        <p class="subtitle">Профильная организация</p>
+        <nav>{nav}</nav>
+    </aside>
+    <main class="main">
+        <header class="topbar"><h1>{esc(title)}</h1>{user_block}</header>
+        {content}
+    </main>
+</body>
+</html>"""
+
+
+def login_page(error=""):
+    err = f'<div class="alert">{esc(error)}</div>' if error else ""
+    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Вход</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="login-page"><section class="login-card"><h1>ООО «СОЮЗ»</h1><p>Информационная система профильной организации для оптимизации строительной деятельности</p>{err}
+<form method="post" action="/login">
+<label>Логин<input name="login" value="admin" required></label>
+<label>Пароль<input name="password" type="password" value="admin123" required></label>
+<button type="submit">Войти</button>
+</form><div class="hint"><b>Тестовые пользователи:</b><br>admin/admin123 — все права<br>director/director123 — контроль и согласование<br>manager/manager123 — проекты, задачи, заявки, риски<br>engineer/engineer123 — свои задачи и заявки<br>accountant/accountant123 — договоры, ресурсы, отчёты</div></section></body></html>"""
+
+
+def alerts_block(user):
+    overdue = query_all("""
+        SELECT t.title, p.name AS project_name, t.due_date FROM tasks t JOIN projects p ON p.id=t.project_id
+        WHERE t.status!='done' AND date(t.due_date) < date('now') ORDER BY t.due_date LIMIT 5
+    """)
+    low = query_all("SELECT name, unit, quantity-reserved AS available, min_balance FROM resources WHERE quantity-reserved <= min_balance ORDER BY available LIMIT 5")
+    pending = query_one("SELECT COUNT(*) AS cnt FROM resource_requests WHERE status='pending'")["cnt"]
+    risks = query_one("SELECT COUNT(*) AS cnt FROM project_risks WHERE status!='closed' AND probability*impact >= 12")["cnt"]
+    overdue_html = "".join(f"<li>{esc(r['title'])} — {esc(r['project_name'])}, срок {esc(r['due_date'])}</li>" for r in overdue) or "<li>Критических просрочек нет</li>"
+    low_html = "".join(f"<li>{esc(r['name'])}: доступно {r['available']} {esc(r['unit'])}, минимум {r['min_balance']}</li>" for r in low) or "<li>Остатки ресурсов в норме</li>"
+    return f"""
+    <section class="panel alerts"><h2>Оперативные уведомления</h2>
+        <div class="alert-grid"><div><h3>Сроки</h3><ul>{overdue_html}</ul></div><div><h3>Ресурсы</h3><ul>{low_html}</ul></div>
+        <div><h3>Согласования</h3><p>Заявок на ресурсы: <b>{pending}</b></p><p>Рисков высокого уровня: <b>{risks}</b></p></div></div>
+    </section>"""
+
+
+def dashboard(user):
+    metrics = query_one("""
+        SELECT
+            (SELECT COUNT(*) FROM projects) AS projects,
+            (SELECT COUNT(*) FROM tasks WHERE status IN ('planned','in_progress','overdue')) AS active_tasks,
+            (SELECT COUNT(*) FROM tasks WHERE status='overdue' OR (status!='done' AND date(due_date) < date('now'))) AS overdue_tasks,
+            (SELECT COALESCE(SUM(budget),0) FROM projects) AS budget,
+            (SELECT COUNT(*) FROM resources WHERE quantity - reserved <= min_balance) AS low_resources,
+            (SELECT COUNT(*) FROM resource_requests WHERE status='pending') AS pending_requests,
+            (SELECT COUNT(*) FROM project_risks WHERE status!='closed') AS open_risks
+    """)
+    project_rows = query_all("""
+        SELECT p.*, c.name AS client_name, ROUND(AVG(t.progress), 0) AS avg_progress, COUNT(t.id) AS task_count
+        FROM projects p JOIN clients c ON c.id=p.client_id LEFT JOIN tasks t ON t.project_id=p.id
+        GROUP BY p.id ORDER BY p.end_date
+    """)
+    cards = f"""
+    <section class="cards">
+        <div class="card"><span>Объекты</span><b>{metrics['projects']}</b></div>
+        <div class="card"><span>Активные задачи</span><b>{metrics['active_tasks']}</b></div>
+        <div class="card warning"><span>Просрочки</span><b>{metrics['overdue_tasks']}</b></div>
+        <div class="card"><span>Бюджет проектов</span><b>{fmt_money(metrics['budget'])}</b></div>
+        <div class="card warning"><span>Ресурсы к пополнению</span><b>{metrics['low_resources']}</b></div>
+        <div class="card"><span>Заявки</span><b>{metrics['pending_requests']}</b></div>
+        <div class="card warning"><span>Открытые риски</span><b>{metrics['open_risks']}</b></div>
+    </section>"""
+    rows = "".join(f"""<tr><td>{esc(r['name'])}</td><td>{esc(r['client_name'])}</td><td>{STATUS_NAMES.get(r['status'], r['status'])}</td><td>{esc(r['end_date'])}</td><td><div class="progress"><span style="width:{int(r['avg_progress'] or 0)}%"></span></div>{int(r['avg_progress'] or 0)}%</td></tr>""" for r in project_rows)
+    return cards + alerts_block(user) + f"""
+    <section class="panel company-card"><h2>«Профильная организация» ООО «СОЮЗ»</h2><p>Система настроена под строительную фирму ООО «СОЮЗ» и используется для учета объектов, задач, ресурсов, договоров, заявок и проектных рисков.</p></section>
+    <section class="panel"><h2>Сводка по объектам</h2><table><thead><tr><th>Объект</th><th>Заказчик</th><th>Статус</th><th>Срок</th><th>Готовность</th></tr></thead><tbody>{rows}</tbody></table></section>
+    <section class="panel"><h2>Что добавлено для оптимизации</h2><p>В системе реализовано разграничение прав пользователей, согласование заявок на ресурсы, контроль минимальных остатков, реестр проектных рисков, обновление готовности задач исполнителем и экспорт отчётов в CSV.</p></section>"""
+
+
+def projects_page(user, message=""):
+    rows = query_all("""
+        SELECT p.*, c.name AS client_name, COUNT(t.id) AS tasks_total, SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS tasks_done
+        FROM projects p JOIN clients c ON c.id=p.client_id LEFT JOIN tasks t ON t.project_id=p.id
+        GROUP BY p.id ORDER BY p.id DESC
+    """)
+    form = ""
+    if can(user, "add_project"):
+        clients = query_all("SELECT id, name FROM clients ORDER BY name")
+        options = "".join(f'<option value="{c["id"]}">{esc(c["name"])}</option>' for c in clients)
+        msg = f'<div class="success">{esc(message)}</div>' if message else ""
+        form = f"""
+        <section class="panel"><h2>Добавить объект</h2>{msg}
+        <form class="grid-form" method="post" action="/projects/add">
+            <label>Название объекта<input name="name" required></label><label>Адрес<input name="address" required></label>
+            <label>Заказчик<select name="client_id">{options}</select></label>
+            <label>Тип<select name="project_type"><option value="construction">Строительство</option><option value="repair">Ремонт</option><option value="finishing">Отделка</option></select></label>
+            <label>Статус<select name="status"><option value="planned">Запланировано</option><option value="in_progress">В работе</option><option value="paused">Приостановлено</option><option value="completed">Завершено</option></select></label>
+            <label>Дата начала<input type="date" name="start_date" required></label><label>Дата окончания<input type="date" name="end_date" required></label>
+            <label>Бюджет<input type="number" step="0.01" name="budget" required></label><button type="submit">Сохранить объект</button>
+        </form></section>"""
+    table_rows = "".join(f"""<tr><td>{esc(r['name'])}</td><td>{esc(r['address'])}</td><td>{esc(r['client_name'])}</td><td>{STATUS_NAMES.get(r['status'], r['status'])}</td><td>{esc(r['start_date'])} — {esc(r['end_date'])}</td><td>{fmt_money(r['budget']) if user['role']!='engineer' else 'скрыто'}</td><td>{r['tasks_done'] or 0}/{r['tasks_total']}</td></tr>""" for r in rows)
+    return form + f"""<section class="panel"><h2>Объекты строительства</h2><table><thead><tr><th>Название</th><th>Адрес</th><th>Заказчик</th><th>Статус</th><th>Срок</th><th>Бюджет</th><th>Задачи</th></tr></thead><tbody>{table_rows}</tbody></table></section>"""
+
+
+def task_table(rows, user, editable=False):
+    table_rows = ""
+    for r in rows:
+        status = r['status']
+        if status != 'done' and r['due_date'] < str(date.today()):
+            status = 'overdue'
+        update_form = ""
+        is_own = user.get('employee_id') and int(user['employee_id']) == int(r['responsible_employee_id'] or 0)
+        if editable or (can(user, 'update_own_task') and is_own):
+            update_form = f"""<form class='inline-form' method='post' action='/tasks/update'>
+                <input type='hidden' name='task_id' value='{r['id']}'>
+                <input type='number' min='0' max='100' name='progress' value='{r['progress']}'>
+                <select name='status'><option value='planned'>Запланировано</option><option value='in_progress'>В работе</option><option value='done'>Выполнено</option></select>
+                <button>Обновить</button></form>"""
+        table_rows += f"""<tr><td>{esc(r['title'])}<br><small>{esc(r['description'])}</small></td><td>{esc(r['project_name'])}</td><td>{esc(r['employee_name'])}</td><td><span class="badge {status}">{STATUS_NAMES.get(status, status)}</span></td><td>{esc(r['priority'])}</td><td>{esc(r['due_date'])}</td><td><div class="progress"><span style="width:{int(r['progress'])}%"></span></div>{r['progress']}%</td><td>{update_form}</td></tr>"""
+    return f"""<table><thead><tr><th>Задача</th><th>Объект</th><th>Ответственный</th><th>Статус</th><th>Приоритет</th><th>Срок</th><th>Готовность</th><th>Действие</th></tr></thead><tbody>{table_rows}</tbody></table>"""
+
+
+def tasks_page(user, message=""):
+    rows = query_all("""
+        SELECT t.*, p.name AS project_name, e.full_name AS employee_name FROM tasks t
+        JOIN projects p ON p.id=t.project_id LEFT JOIN employees e ON e.id=t.responsible_employee_id
+        ORDER BY date(t.due_date), t.priority DESC
+    """)
+    form = ""
+    if can(user, "add_task"):
+        projects = query_all("SELECT id, name FROM projects ORDER BY name")
+        employees = query_all("SELECT id, full_name FROM employees ORDER BY full_name")
+        p_opts = "".join(f'<option value="{p["id"]}">{esc(p["name"])}</option>' for p in projects)
+        e_opts = "".join(f'<option value="{e["id"]}">{esc(e["full_name"])}</option>' for e in employees)
+        msg = f'<div class="success">{esc(message)}</div>' if message else ""
+        form = f"""<section class="panel"><h2>Добавить задачу</h2>{msg}<form class="grid-form" method="post" action="/tasks/add">
+            <label>Объект<select name="project_id">{p_opts}</select></label><label>Название<input name="title" required></label>
+            <label>Ответственный<select name="responsible_employee_id">{e_opts}</select></label><label>Приоритет<select name="priority"><option value="low">Низкий</option><option value="medium">Средний</option><option value="high">Высокий</option></select></label>
+            <label>Статус<select name="status"><option value="planned">Запланировано</option><option value="in_progress">В работе</option><option value="done">Выполнено</option></select></label>
+            <label>Начало<input type="date" name="start_date" required></label><label>Срок<input type="date" name="due_date" required></label>
+            <label>Готовность, %<input type="number" min="0" max="100" name="progress" value="0"></label>
+            <label class="wide">Описание<textarea name="description"></textarea></label><button type="submit">Сохранить задачу</button></form></section>"""
+    return form + f"<section class='panel'><h2>План работ и контроль сроков</h2>{task_table(rows, user, editable=can(user, 'update_task'))}</section>"
+
+
+def my_tasks_page(user):
+    if user.get('employee_id'):
+        rows = query_all("""
+            SELECT t.*, p.name AS project_name, e.full_name AS employee_name FROM tasks t
+            JOIN projects p ON p.id=t.project_id LEFT JOIN employees e ON e.id=t.responsible_employee_id
+            WHERE t.responsible_employee_id=? ORDER BY date(t.due_date)
+        """, (user['employee_id'],))
+    else:
+        rows = query_all("""
+            SELECT t.*, p.name AS project_name, e.full_name AS employee_name FROM tasks t
+            JOIN projects p ON p.id=t.project_id LEFT JOIN employees e ON e.id=t.responsible_employee_id
+            ORDER BY date(t.due_date) LIMIT 10
+        """)
+    return f"<section class='panel'><h2>Мои задачи</h2><p>Исполнитель видит назначенные ему работы и может обновлять процент готовности без доступа к финансовым разделам.</p>{task_table(rows, user, editable=can(user, 'update_task'))}</section>"
+
+
+def resources_page(user, message=""):
+    rows = query_all("SELECT *, quantity-reserved AS available FROM resources ORDER BY category, name")
+    form = ""
+    if can(user, "add_resource"):
+        msg = f'<div class="success">{esc(message)}</div>' if message else ""
+        form = f"""<section class="panel"><h2>Добавить ресурс</h2>{msg}<form class="grid-form" method="post" action="/resources/add">
+            <label>Наименование<input name="name" required></label><label>Категория<select name="category"><option>материал</option><option>техника</option><option>персонал</option></select></label>
+            <label>Ед. изм.<input name="unit" required></label><label>Количество<input type="number" step="0.01" name="quantity" required></label>
+            <label>Резерв<input type="number" step="0.01" name="reserved" value="0"></label><label>Минимальный остаток<input type="number" step="0.01" name="min_balance" value="5"></label>
+            <label>Цена за ед.<input type="number" step="0.01" name="unit_cost" value="0"></label><button type="submit">Сохранить ресурс</button></form></section>"""
+    table_rows = "".join(f"""<tr><td>{esc(r['name'])}</td><td>{esc(r['category'])}</td><td>{esc(r['unit'])}</td><td>{r['quantity']}</td><td>{r['reserved']}</td><td class="{'danger' if r['available'] <= r['min_balance'] else ''}">{r['available']}</td><td>{r['min_balance']}</td><td>{fmt_money(r['unit_cost'])}</td></tr>""" for r in rows)
+    return form + f"""<section class="panel"><h2>Склад и ресурсы</h2><table><thead><tr><th>Ресурс</th><th>Категория</th><th>Ед.</th><th>Всего</th><th>В резерве</th><th>Доступно</th><th>Мин. остаток</th><th>Цена</th></tr></thead><tbody>{table_rows}</tbody></table></section>"""
+
+
+def requests_page(user):
+    projects = query_all("SELECT id, name FROM projects ORDER BY name")
+    resources = query_all("SELECT id, name, unit, quantity-reserved AS available FROM resources ORDER BY name")
+    p_opts = "".join(f'<option value="{p["id"]}">{esc(p["name"])}</option>' for p in projects)
+    r_opts = "".join(f'<option value="{r["id"]}">{esc(r["name"])} — доступно {r["available"]} {esc(r["unit"])}</option>' for r in resources)
+    form = ""
+    if can(user, "add_request"):
+        form = f"""<section class='panel'><h2>Создать заявку на ресурс</h2><form class='grid-form' method='post' action='/requests/add'>
+        <label>Объект<select name='project_id'>{p_opts}</select></label><label>Ресурс<select name='resource_id'>{r_opts}</select></label>
+        <label>Количество<input type='number' step='0.01' name='quantity' required></label><label class='wide'>Комментарий<textarea name='comment'></textarea></label>
+        <button>Отправить заявку</button></form></section>"""
+    where = ""
+    params = ()
+    if user['role'] == 'engineer':
+        where = "WHERE rr.requester_user_id=?"
+        params = (user['id'],)
+    rows = query_all(f"""
+        SELECT rr.*, p.name AS project_name, r.name AS resource_name, r.unit, u.full_name AS requester
+        FROM resource_requests rr JOIN projects p ON p.id=rr.project_id JOIN resources r ON r.id=rr.resource_id JOIN users u ON u.id=rr.requester_user_id
+        {where} ORDER BY rr.id DESC
+    """, params)
+    table_rows = ""
+    for r in rows:
+        actions = ""
+        if r['status'] == 'pending' and can(user, 'approve_request'):
+            actions = f"""<form class='inline-form' method='post' action='/requests/approve'><input type='hidden' name='id' value='{r['id']}'><button>Согласовать</button></form>
+            <form class='inline-form' method='post' action='/requests/reject'><input type='hidden' name='id' value='{r['id']}'><button class='danger-btn'>Отклонить</button></form>"""
+        table_rows += f"<tr><td>{esc(r['project_name'])}</td><td>{esc(r['resource_name'])}</td><td>{r['quantity']} {esc(r['unit'])}</td><td>{esc(r['requester'])}</td><td><span class='badge {r['status']}'>{STATUS_NAMES.get(r['status'], r['status'])}</span></td><td>{esc(r['comment'])}</td><td>{actions}</td></tr>"
+    return form + f"<section class='panel'><h2>Заявки на ресурсы</h2><table><thead><tr><th>Объект</th><th>Ресурс</th><th>Кол-во</th><th>Инициатор</th><th>Статус</th><th>Комментарий</th><th>Действие</th></tr></thead><tbody>{table_rows}</tbody></table></section>"
+
+
+def risks_page(user):
+    projects = query_all("SELECT id, name FROM projects ORDER BY name")
+    p_opts = "".join(f'<option value="{p["id"]}">{esc(p["name"])}</option>' for p in projects)
+    form = ""
+    if can(user, "add_risk"):
+        form = f"""<section class='panel'><h2>Добавить риск</h2><form class='grid-form' method='post' action='/risks/add'>
+        <label>Объект<select name='project_id'>{p_opts}</select></label><label>Риск<input name='title' required></label>
+        <label>Вероятность 1–5<input type='number' min='1' max='5' name='probability' value='3'></label><label>Влияние 1–5<input type='number' min='1' max='5' name='impact' value='3'></label>
+        <label>Статус<select name='status'><option value='open'>Открыт</option><option value='controlled'>На контроле</option><option value='closed'>Закрыт</option></select></label>
+        <label class='wide'>Меры реагирования<textarea name='mitigation'></textarea></label><button>Сохранить риск</button></form></section>"""
+    rows = query_all("""SELECT pr.*, p.name AS project_name, probability*impact AS score FROM project_risks pr JOIN projects p ON p.id=pr.project_id ORDER BY score DESC, pr.id DESC""")
+    table_rows = "".join(f"<tr><td>{esc(r['project_name'])}</td><td>{esc(r['title'])}</td><td>{r['probability']}</td><td>{r['impact']}</td><td class='{'danger' if r['score']>=12 else ''}'>{r['score']}</td><td>{STATUS_NAMES.get(r['status'], r['status'])}</td><td>{esc(r['mitigation'])}</td></tr>" for r in rows)
+    return form + f"<section class='panel'><h2>Реестр проектных рисков</h2><table><thead><tr><th>Объект</th><th>Риск</th><th>Вероятность</th><th>Влияние</th><th>Оценка</th><th>Статус</th><th>Меры</th></tr></thead><tbody>{table_rows}</tbody></table></section>"
+
+
+def clients_page(user):
+    rows = query_all("SELECT * FROM clients ORDER BY name")
+    table_rows = "".join(f"<tr><td>{esc(r['name'])}</td><td>{esc(r['phone'])}</td><td>{esc(r['email'])}</td><td>{esc(r['address'])}</td></tr>" for r in rows)
+    return f"""<section class="panel"><h2>Заказчики</h2><p>Раздел используется для централизованного хранения контактных данных заказчиков и связи с объектами строительства.</p><table><thead><tr><th>Наименование</th><th>Телефон</th><th>Email</th><th>Адрес</th></tr></thead><tbody>{table_rows}</tbody></table></section>"""
+
+
+def contracts_page(user):
+    rows = query_all("""SELECT ct.*, c.name AS client_name, p.name AS project_name FROM contracts ct JOIN clients c ON c.id=ct.client_id JOIN projects p ON p.id=ct.project_id ORDER BY ct.sign_date DESC""")
+    table_rows = "".join(f"<tr><td>{esc(r['number'])}</td><td>{esc(r['client_name'])}</td><td>{esc(r['project_name'])}</td><td>{esc(r['sign_date'])}</td><td>{fmt_money(r['amount'])}</td><td>{STATUS_NAMES.get(r['status'], r['status'])}</td></tr>" for r in rows)
+    return f"""<section class="panel"><h2>Договоры</h2><p>Доступ к договорной информации ограничен: исполнитель не видит финансовый раздел, бухгалтер работает с договорами и отчётами.</p><table><thead><tr><th>Номер</th><th>Заказчик</th><th>Объект</th><th>Дата</th><th>Сумма</th><th>Статус</th></tr></thead><tbody>{table_rows}</tbody></table></section>"""
+
+
+def reports_page(user):
+    status_rows = query_all("SELECT status, COUNT(*) AS cnt FROM tasks GROUP BY status ORDER BY cnt DESC")
+    resource_cost = query_one("SELECT SUM((quantity-reserved)*unit_cost) AS total FROM resources")
+    project_rows = query_all("""
+        SELECT p.name, p.budget, COALESCE(SUM(tr.planned_quantity*r.unit_cost),0) AS planned_resource_cost
+        FROM projects p LEFT JOIN tasks t ON t.project_id=p.id LEFT JOIN task_resources tr ON tr.task_id=t.id LEFT JOIN resources r ON r.id=tr.resource_id
+        GROUP BY p.id ORDER BY p.budget DESC
+    """)
+    status_html = "".join(f"<tr><td>{STATUS_NAMES.get(r['status'], r['status'])}</td><td>{r['cnt']}</td></tr>" for r in status_rows)
+    project_html = "".join(f"<tr><td>{esc(r['name'])}</td><td>{fmt_money(r['budget'])}</td><td>{fmt_money(r['planned_resource_cost'])}</td><td>{round((r['planned_resource_cost'] or 0)/(r['budget'] or 1)*100, 1)}%</td></tr>" for r in project_rows)
+    export = "<p><a class='button-link' href='/reports/export.csv'>Выгрузить отчёт CSV</a></p>" if can(user, 'export_reports') else ""
+    return f"""
+    <section class="cards"><div class="card"><span>Стоимость доступных ресурсов</span><b>{fmt_money(resource_cost['total'] or 0)}</b></div></section>
+    <section class="panel"><h2>Задачи по статусам</h2>{export}<table><thead><tr><th>Статус</th><th>Количество</th></tr></thead><tbody>{status_html}</tbody></table></section>
+    <section class="panel"><h2>Плановая стоимость ресурсов по объектам</h2><table><thead><tr><th>Объект</th><th>Бюджет</th><th>Плановые ресурсы</th><th>Доля ресурсов</th></tr></thead><tbody>{project_html}</tbody></table></section>
+    <section class="panel"><h2>Вывод для оценки внедрения</h2><p>После внедрения прототипа данные по объектам, задачам, ресурсам и договорам находятся в одной базе. Добавленные права доступа сокращают риск несанкционированного изменения данных, а заявки на ресурсы фиксируют управленческие решения.</p></section>"""
+
+
+def audit_page(user):
+    rows = query_all("""SELECT a.*, u.full_name FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 100""")
+    table_rows = "".join(f"<tr><td>{esc(r['created_at'])}</td><td>{esc(r['full_name'])}</td><td>{esc(r['action'])}</td><td>{esc(r['details'])}</td></tr>" for r in rows)
+    return f"""<section class="panel"><h2>Журнал действий</h2><p>Журнал фиксирует добавление объектов, задач, ресурсов, заявок и изменение статусов. Раздел доступен только администратору и руководителю.</p><table><thead><tr><th>Дата</th><th>Пользователь</th><th>Действие</th><th>Детали</th></tr></thead><tbody>{table_rows}</tbody></table></section>"""
+
+
+def permissions_page(user):
+    rows = ""
+    for role, pages in ROLE_PAGES.items():
+        rows += f"<tr><td>{ROLE_NAMES[role]}</td><td>{', '.join(text for href,text in NAV_ITEMS if href in pages)}</td><td>{', '.join(sorted(ROLE_ACTIONS.get(role,set())))}</td></tr>"
+    return f"<section class='panel'><h2>Матрица разграничения прав</h2><p>Матрица используется в практической части КР для обоснования защиты данных и различий пользовательских сценариев.</p><table><thead><tr><th>Роль</th><th>Доступные разделы</th><th>Разрешённые операции</th></tr></thead><tbody>{rows}</tbody></table></section>"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/static/"):
+            return self.serve_static()
+        if self.path == "/login":
+            return self.send_html(login_page())
+        if self.path == "/logout":
+            sid = self.get_sid()
+            if sid in SESSIONS:
+                del SESSIONS[sid]
+            return self.redirect("/login")
+        user = self.current_user()
+        if not user:
+            return self.redirect("/login")
+        path = urlparse(self.path).path
+        if path == "/reports/export.csv":
+            if not require_action(self, user, "export_reports"):
+                return
+            return self.export_reports_csv()
+        pages = {
+            "/": ("Панель управления", dashboard), "/projects": ("Объекты строительства", projects_page),
+            "/tasks": ("План работ", tasks_page), "/my-tasks": ("Мои задачи", my_tasks_page),
+            "/resources": ("Ресурсы", resources_page), "/requests": ("Заявки на ресурсы", requests_page),
+            "/risks": ("Реестр рисков", risks_page), "/clients": ("Заказчики", clients_page),
+            "/contracts": ("Договоры", contracts_page), "/reports": ("Отчёты", reports_page),
+            "/audit": ("Журнал действий", audit_page), "/permissions": ("Права пользователей", permissions_page),
+        }
+        if path in pages:
+            if not can_page(user, path):
+                return self.send_html(layout("Доступ запрещён", f"<section class='panel'><h2>Раздел недоступен</h2><p>Роль {ROLE_NAMES.get(user['role'], user['role'])} не имеет доступа к выбранному разделу.</p></section>", user), code=403)
+            title, func = pages[path]
+            return self.send_html(layout(title, func(user), user))
+        self.send_error(404, "Страница не найдена")
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode("utf-8")
+        data = {k: v[0] for k, v in parse_qs(body).items()}
+        if path == "/login":
+            user = query_one("SELECT * FROM users WHERE login=? AND password=?", (data.get("login", ""), data.get("password", "")))
+            if not user:
+                return self.send_html(login_page("Неверный логин или пароль"))
+            sid = uuid.uuid4().hex
+            SESSIONS[sid] = dict(user)
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", f"sid={sid}; Path=/; HttpOnly")
+            self.end_headers()
+            return
+        user = self.current_user()
+        if not user:
+            return self.redirect("/login")
+        if path == "/projects/add":
+            if not require_action(self, user, "add_project"): return
+            execute("INSERT INTO projects(name,address,client_id,project_type,status,start_date,end_date,budget) VALUES (?,?,?,?,?,?,?,?)", (data['name'], data['address'], data['client_id'], data['project_type'], data['status'], data['start_date'], data['end_date'], data['budget']))
+            log_action(user, "Добавлен объект", data['name'])
+            return self.redirect("/projects")
+        if path == "/tasks/add":
+            if not require_action(self, user, "add_task"): return
+            execute("INSERT INTO tasks(project_id,title,description,responsible_employee_id,created_by_user_id,status,priority,start_date,due_date,progress) VALUES (?,?,?,?,?,?,?,?,?,?)", (data['project_id'], data['title'], data.get('description',''), data['responsible_employee_id'], user['id'], data['status'], data['priority'], data['start_date'], data['due_date'], data.get('progress', 0)))
+            log_action(user, "Добавлена задача", data['title'])
+            return self.redirect("/tasks")
+        if path == "/tasks/update":
+            task = query_one("SELECT * FROM tasks WHERE id=?", (data['task_id'],))
+            own = task and user.get('employee_id') and int(user['employee_id']) == int(task['responsible_employee_id'] or 0)
+            if not (can(user, 'update_task') or (can(user, 'update_own_task') and own)):
+                return require_action(self, user, "update_task")
+            execute("UPDATE tasks SET progress=?, status=? WHERE id=?", (data['progress'], data['status'], data['task_id']))
+            log_action(user, "Обновлена задача", f"ID {data['task_id']}: {data['progress']}%, {data['status']}")
+            return self.redirect("/my-tasks" if user['role']=='engineer' else "/tasks")
+        if path == "/resources/add":
+            if not require_action(self, user, "add_resource"): return
+            execute("INSERT INTO resources(name,category,unit,quantity,reserved,unit_cost,min_balance) VALUES (?,?,?,?,?,?,?)", (data['name'], data['category'], data['unit'], data['quantity'], data.get('reserved',0), data.get('unit_cost',0), data.get('min_balance',5)))
+            log_action(user, "Добавлен ресурс", data['name'])
+            return self.redirect("/resources")
+        if path == "/requests/add":
+            if not require_action(self, user, "add_request"): return
+            execute("INSERT INTO resource_requests(project_id,resource_id,requester_user_id,quantity,comment) VALUES (?,?,?,?,?)", (data['project_id'], data['resource_id'], user['id'], data['quantity'], data.get('comment','')))
+            log_action(user, "Создана заявка на ресурс", f"Ресурс ID {data['resource_id']}, количество {data['quantity']}")
+            return self.redirect("/requests")
+        if path in ("/requests/approve", "/requests/reject"):
+            action = "approve_request" if path.endswith("approve") else "reject_request"
+            if not require_action(self, user, action): return
+            req = query_one("SELECT * FROM resource_requests WHERE id=?", (data['id'],))
+            if not req:
+                return self.redirect("/requests")
+            new_status = "approved" if action == "approve_request" else "rejected"
+            execute("UPDATE resource_requests SET status=?, resolved_at=CURRENT_TIMESTAMP WHERE id=?", (new_status, data['id']))
+            if new_status == "approved":
+                execute("UPDATE resources SET reserved=reserved+? WHERE id=?", (req['quantity'], req['resource_id']))
+            log_action(user, "Изменён статус заявки", f"ID {data['id']}: {new_status}")
+            return self.redirect("/requests")
+        if path == "/risks/add":
+            if not require_action(self, user, "add_risk"): return
+            execute("INSERT INTO project_risks(project_id,title,probability,impact,mitigation,status) VALUES (?,?,?,?,?,?)", (data['project_id'], data['title'], data['probability'], data['impact'], data.get('mitigation',''), data['status']))
+            log_action(user, "Добавлен риск", data['title'])
+            return self.redirect("/risks")
+        self.send_error(404, "Действие не найдено")
+
+    def export_reports_csv(self):
+        rows = query_all("""
+            SELECT p.name AS project, p.budget, COUNT(t.id) AS tasks,
+                   SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done_tasks,
+                   ROUND(AVG(t.progress), 0) AS avg_progress
+            FROM projects p LEFT JOIN tasks t ON t.project_id=p.id GROUP BY p.id ORDER BY p.name
+        """)
+        output = io.StringIO()
+        writer = csv.writer(output, delimiter=';')
+        writer.writerow(["Объект", "Бюджет", "Задач всего", "Задач выполнено", "Средняя готовность"])
+        for r in rows:
+            writer.writerow([r['project'], r['budget'], r['tasks'], r['done_tasks'] or 0, r['avg_progress'] or 0])
+        data = output.getvalue().encode('utf-8-sig')
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", "attachment; filename=construction_report.csv")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def get_sid(self):
+        raw = self.headers.get("Cookie", "")
+        jar = cookies.SimpleCookie(raw)
+        return jar.get("sid").value if jar.get("sid") else None
+
+    def current_user(self):
+        sid = self.get_sid()
+        return SESSIONS.get(sid)
+
+    def serve_static(self):
+        name = self.path.replace("/static/", "", 1)
+        target = STATIC_DIR / name
+        if not target.exists() or not target.is_file():
+            self.send_error(404)
+            return
+        content_type = "text/css; charset=utf-8" if target.suffix == ".css" else "text/plain; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(target.read_bytes())
+
+    def send_html(self, body, code=200):
+        encoded = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.end_headers()
+
+
+def main():
+    force = "--reset" in sys.argv
+    init_db(force=force)
+    print(f"Система запущена: http://{HOST}:{PORT}")
+    print("Для входа используйте admin/admin123")
+    HTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
